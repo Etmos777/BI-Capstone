@@ -1,4 +1,4 @@
-"""Local development account service. SQLite is only a development adapter."""
+"""GDPeso account service (development SQLite adapter; explicit production configuration)."""
 import base64, binascii, re, os, sqlite3, secrets, hashlib, json, time
 from pathlib import Path
 from flask import Flask, request, jsonify, make_response
@@ -7,7 +7,17 @@ from argon2.exceptions import VerificationError
 app=Flask(__name__)
 app.config['MAX_CONTENT_LENGTH']=12000000
 ph=PasswordHasher()
-path=Path(__file__).resolve().parents[2]/'.local-username-accounts.sqlite3'
+IS_PRODUCTION=os.environ.get('GDPESO_ENV')=='production'
+if IS_PRODUCTION and not os.environ.get('GDPESO_ACCOUNTS_DB'):
+    raise RuntimeError('GDPESO_ACCOUNTS_DB is required in production')
+path=Path(os.environ.get('GDPESO_ACCOUNTS_DB', str(Path(__file__).resolve().parents[2]/'.local-username-accounts.sqlite3')))
+if IS_PRODUCTION:
+    raw_origins=os.environ.get('GDPESO_ALLOWED_ORIGINS', '')
+    ALLOWED_ORIGINS=frozenset(o.strip() for o in raw_origins.split(',') if o.strip())
+    if not ALLOWED_ORIGINS or any(not o.startswith('https://') for o in ALLOWED_ORIGINS):
+        raise RuntimeError('GDPESO_ALLOWED_ORIGINS must list explicit HTTPS origins in production')
+else:
+    ALLOWED_ORIGINS=frozenset(('http://localhost:5173','http://127.0.0.1:5173'))
 def db():
     c=sqlite3.connect(path); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); return c
 with db() as c:
@@ -33,7 +43,13 @@ def user():
     with db() as c: return c.execute('SELECT u.id,u.username,u.role,a.image AS avatar FROM users u LEFT JOIN avatars a ON a.user_id=u.id JOIN sessions s ON u.id=s.user_id WHERE s.token=? AND s.expires>? AND u.suspended=0',(token(),int(time.time()))).fetchone()
 @app.before_request
 def guard():
-    if request.method not in ('GET','HEAD') and (not request.is_json or request.headers.get('Origin') not in ('http://localhost:5173','http://127.0.0.1:5173')): return jsonify(error='Invalid request origin or content type'),403
+    if request.method in ('GET', 'HEAD', 'OPTIONS'):
+        return None
+    if request.headers.get('Origin') not in ALLOWED_ORIGINS:
+        return jsonify(error='Invalid request origin'),403
+    # Bodyless DELETE requests should not be required to advertise JSON.
+    if request.method in ('POST', 'PUT', 'PATCH') and not request.is_json:
+        return jsonify(error='JSON content type required'),415
 @app.post('/api/auth/register')
 def register():
     d=request.get_json(); username=str(d.get('username','')).strip().lower(); pw=str(d.get('password',''))
@@ -51,14 +67,14 @@ def login():
         except VerificationError: valid=False
         if not valid or u['suspended']: return jsonify(error='Invalid credentials'),401
         c.execute('UPDATE users SET last_login=? WHERE id=?',(int(time.time()),u['id'])); raw=secrets.token_urlsafe(32); c.execute('DELETE FROM sessions WHERE expires<=? OR token=?',(int(time.time()),token())); c.execute('INSERT INTO sessions VALUES(?,?,?)',(hashlib.sha256(raw.encode()).hexdigest(),u['id'],int(time.time())+86400))
-    r=make_response(jsonify(ok=True)); r.set_cookie('gdpeso_session',raw,httponly=True,samesite='Lax',max_age=86400); return r
+    r=make_response(jsonify(ok=True)); r.set_cookie('gdpeso_session',raw,httponly=True,secure=IS_PRODUCTION,samesite='Lax',max_age=86400); return r
 @app.get('/api/auth/me')
 def me():
     u=user(); return jsonify(user=dict(u) if u else None)
 @app.post('/api/auth/logout')
 def logout():
     with db() as c: c.execute('DELETE FROM sessions WHERE token=?',(token(),))
-    r=make_response(jsonify(ok=True)); r.delete_cookie('gdpeso_session'); return r
+    r=make_response(jsonify(ok=True)); r.delete_cookie('gdpeso_session',secure=IS_PRODUCTION,samesite='Lax'); return r
 @app.route('/api/saved-analyses',methods=['GET','POST'])
 def analyses():
     u=user()
@@ -86,7 +102,7 @@ with db() as c:
 from functools import wraps
 from datetime import date, datetime, timedelta, timezone
 import math
-DATA=Path(__file__).resolve().parents[2]/'public'/'data'
+DATA=Path(os.environ.get('GDPESO_DATA_DIR', str(Path(__file__).resolve().parents[2]/'public'/'data')))
 GROUPS=('national','regional','cpi','household','expenditure','worldbank')
 def admin_only(fn):
     @wraps(fn)
@@ -118,7 +134,7 @@ def event():
     with db() as c:
         record_engagement(c,e,detail)
         if e=='page': c.execute('INSERT OR IGNORE INTO engagement_visitors VALUES(?,?)',(engagement_day(),hashlib.sha256(visitor.encode()).hexdigest()))
-    r=make_response(jsonify(ok=True)); r.set_cookie('gdpeso_visitor',visitor,httponly=True,samesite='Lax',max_age=86400*90); return r
+    r=make_response(jsonify(ok=True)); r.set_cookie('gdpeso_visitor',visitor,httponly=True,secure=IS_PRODUCTION,samesite='Lax',max_age=86400*90); return r
 @app.get('/api/admin/engagement')
 @admin_only
 def engagement():
@@ -171,6 +187,7 @@ def datasets():
 @app.post('/api/admin/datasets/<group>')
 @admin_only
 def update_dataset(group):
+    if IS_PRODUCTION: return jsonify(error='Production dataset editing is disabled until a published-data update workflow exists'),403
     if group not in GROUPS: return jsonify(error='Unknown dataset'),404
     tables=request.get_json(); f=DATA/(group+'.json')
     try:
@@ -215,8 +232,8 @@ if __name__=='__main__':
     import sys
     if '--init-admin' in sys.argv:
         import getpass
-        pw=getpass.getpass('Local admin password (admin for demo only): ')
-        if not pw or len(pw)>128: raise SystemExit('Invalid password')
+        pw=getpass.getpass('Administrator password (local demo may use admin): ')
+        if not pw or len(pw)>128 or (IS_PRODUCTION and len(pw)<12): raise SystemExit('Invalid password (production requires at least 12 characters)')
         with db() as c:
             c.execute("INSERT INTO users(username,password,role,created_at) VALUES('admin',?,'admin',?) ON CONFLICT(username) DO UPDATE SET password=excluded.password,role='admin',suspended=0",(ph.hash(pw),int(time.time())))
             c.execute("DELETE FROM sessions WHERE user_id=(SELECT id FROM users WHERE username='admin')")
