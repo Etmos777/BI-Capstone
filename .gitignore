@@ -4,4 +4,11 @@ dist/
 .env.*
 !.env.example
 .DS_Store
+
+.local-username-accounts.sqlite3*
+.venv/
+venv/
+.local-*.sqlite3*
+data.zip
+*.zip
 __pycache__/
